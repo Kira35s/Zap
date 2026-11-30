@@ -8,15 +8,19 @@ Rectangle {
     color: "#e6000000"
 
     readonly property var shortcuts: [
+        ["H", qsTr("Home: a featured title and rows to browse")],
         ["1 – 8", qsTr("Live TV, TV guide, movies, series, favourites, continue watching, sources, settings")],
         ["/", qsTr("Search")],
         ["↑ ↓ ← →", qsTr("Move; Left goes back to the categories")],
+        ["↑ ↓", qsTr("On a browse page: from row to row; ← → along a row")],
         [qsTr("Enter"), qsTr("Play, or open a movie's sheet or a series; on a playing channel, full screen")],
         [qsTr("Esc"), qsTr("Back: leave full screen, close the sheet or the series, clear the search")],
         [qsTr("Space"), qsTr("Pause and resume")],
         ["↑ ↓  " + qsTr("PgUp PgDn"), qsTr("Previous and next channel while watching")],
         ["← →  Shift+← →", qsTr("Skip 10 seconds or 1 minute in a movie or an episode")],
         ["F", qsTr("Add to or remove from favourites")],
+        ["9", qsTr("Downloads: movies and episodes kept for watching offline")],
+        ["D", qsTr("Download a movie or an episode for watching offline")],
         ["A", qsTr("Change the audio language while watching")],
         ["S", qsTr("Subtitles: off, or the next language")],
         ["M", qsTr("Mute")],

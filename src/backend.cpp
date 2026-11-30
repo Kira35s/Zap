@@ -1,6 +1,8 @@
 #include "backend.h"
 
+#include <QDate>
 #include <QDateTime>
+#include <QSet>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -12,12 +14,19 @@
 #include <QMap>
 #include <QProcess>
 #include <QSaveFile>
+#include <QStorageInfo>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
 #include <QtConcurrent>
 #include <algorithm>
 #include <memory>
+
+#ifdef Q_OS_ANDROID
+#include <QCoreApplication>
+#include <QJniEnvironment>
+#include <QJniObject>
+#endif
 
 namespace {
 
@@ -70,8 +79,16 @@ Backend::Backend(const QString &configDir, const QString &dataDir, const QString
       m_configDir(configDir.isEmpty() ? xdg("XDG_CONFIG_HOME", "/.config") : configDir),
       m_dataDir(dataDir.isEmpty() ? xdg("XDG_DATA_HOME", "/.local/share") : dataDir),
       m_cacheDir(cacheDir.isEmpty() ? xdg("XDG_CACHE_HOME", "/.cache") : cacheDir),
+      m_offline(new Offline(m_dataDir + "/downloads", this)),
       m_entries(new EntryModel(this, this)),
       m_episodes(new EntryModel(this, this)) {
+    connect(m_offline, &Offline::changed, this, [this] {
+        emit downloadsChanged();
+        touchLibrary();
+        bump();
+    });
+    connect(m_offline, &Offline::progressed, this, &Backend::downloadsChanged);
+    connect(m_offline, &Offline::activeChanged, this, &Backend::keepAwake);
     m_now = QDateTime::currentSecsSinceEpoch();
     m_tick.setInterval(30000);
     connect(&m_tick, &QTimer::timeout, this, [this] {
@@ -247,6 +264,7 @@ void Backend::removeSource(const QString &id) {
     rebuildIndex();
     rebuildCategories();
     rebuild();
+    touchLibrary();
     bump();
 }
 
@@ -345,6 +363,7 @@ void Backend::applyCatalog(const QString &sourceId, Catalog catalog) {
     rebuildIndex();
     rebuildCategories();
     rebuild();
+    touchLibrary();
     bump();
 }
 
@@ -518,6 +537,7 @@ void Backend::addProblem(const Source &source, const QString &problem) {
 void Backend::retranslate() {
     rebuildCategories();
     m_entries->touch();
+    touchLibrary();
     bump();
 }
 
@@ -627,7 +647,12 @@ Entry Backend::lookup(const QString &key) const {
     const auto it = m_index.constFind(key);
     if (it != m_index.cend())
         return *it;
-    return m_resume.value(key).entry;
+    if (const auto resume = m_resume.constFind(key); resume != m_resume.cend())
+        return resume->entry;
+    // Downloads keep their own copy, for when the lists can't load.
+    if (const Download *item = m_offline->find(key))
+        return item->entry;
+    return {};
 }
 
 QVariantMap Backend::entry(const QString &key) const {
@@ -639,8 +664,16 @@ QVariantMap Backend::entry(const QString &key) const {
     map.insert("favorite", isFavorite(key));
     map.insert("progress", progress(key));
     map.insert("position", double(m_resume.value(key).position));
-    if (e.kind == Entry::Episode)
-        map.insert("seriesName", lookup(e.seriesKey).name);
+    // A downloaded copy plays instead of the stream.
+    const QString local = m_offline->localFile(key);
+    if (!local.isEmpty())
+        map.insert("url", QUrl::fromLocalFile(local).toString());
+    map.insert("offline", !local.isEmpty());
+    if (e.kind == Entry::Episode) {
+        const Download *item = m_offline->find(key);
+        const QString seriesName = lookup(e.seriesKey).name;
+        map.insert("seriesName", seriesName.isEmpty() && item ? item->seriesName : seriesName);
+    }
     if (e.kind == Entry::Live) {
         const NowNext guide = m_guide.at(e, m_now);
         if (guide.now) {
@@ -682,6 +715,7 @@ void Backend::toggleFavorite(const QString &key) {
         m_entries->touch();
     }
     m_episodes->touch();
+    touchLibrary();
     bump();
 }
 
@@ -696,11 +730,15 @@ void Backend::savePosition(const QString &key, double position, double duration)
     const Entry e = lookup(key);
     if (e.key.isEmpty() || e.kind == Entry::Live)
         return;
+    const bool fresh = !m_resume.contains(key);
     if (duration > 0 && position >= duration * 0.95) {
         // Finished: it leaves "Continue watching".
         if (!m_resume.remove(key))
             return;
+        touchLibrary();
     } else if (position >= 30000) {
+        if (fresh)
+            touchLibrary();
         Resume &r = m_resume[key];
         r.position = qint64(position);
         r.duration = qint64(duration);
@@ -721,6 +759,7 @@ void Backend::forget(const QString &key) {
     scheduleSave();
     if (m_section == "continue")
         rebuild();
+    touchLibrary();
     bump();
 }
 
@@ -766,6 +805,33 @@ bool Backend::openExternally(const QString &key, double position) {
     const Entry e = lookup(key);
     if (e.url.isEmpty())
         return false;
+#ifdef Q_OS_ANDROID
+    // Offers the stream to whichever video player is installed (VLC, MX Player…).
+    Q_UNUSED(position)
+    const QJniObject uri = QJniObject::callStaticObjectMethod(
+        "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;",
+        QJniObject::fromString(e.url).object<jstring>());
+    QJniObject intent("android/content/Intent", "(Ljava/lang/String;)V",
+                      QJniObject::fromString("android.intent.action.VIEW").object<jstring>());
+    intent.callObjectMethod("setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+                            uri.object(), QJniObject::fromString("video/*").object<jstring>());
+    intent.callObjectMethod("putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                            QJniObject::fromString("title").object<jstring>(),
+                            QJniObject::fromString(e.name).object<jstring>());
+    const QJniObject chooser = QJniObject::callStaticObjectMethod(
+        "android/content/Intent", "createChooser",
+        "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+        intent.object(), QJniObject::fromString(e.name).object<jstring>());
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    context.callMethod<void>("startActivity", "(Landroid/content/Intent;)V", chooser.object());
+    QJniEnvironment env;
+    if (env.checkAndClearExceptions()) {
+        m_problems << tr("No other app on this device can play this stream.");
+        emit statusChanged();
+        return false;
+    }
+    return true;
+#else
     const QString mpv = QStandardPaths::findExecutable("mpv");
     if (mpv.isEmpty()) {
         m_problems << tr("mpv isn't installed. Install it with: omarchy-pkg-add mpv");
@@ -777,6 +843,98 @@ bool Backend::openExternally(const QString &key, double position) {
         arguments << "--start=" + QString::number(qint64(position / 1000));
     arguments << e.url;
     return QProcess::startDetached(mpv, arguments);
+#endif
+}
+
+void Backend::keepScreenOn(bool on) {
+#ifdef Q_OS_ANDROID
+    QNativeInterface::QAndroidApplication::runOnAndroidMainThread([on] {
+        const QJniObject activity = QNativeInterface::QAndroidApplication::context();
+        const QJniObject window = activity.callObjectMethod("getWindow", "()Landroid/view/Window;");
+        constexpr jint FLAG_KEEP_SCREEN_ON = 0x80;
+        if (on)
+            window.callMethod<void>("addFlags", "(I)V", FLAG_KEEP_SCREEN_ON);
+        else
+            window.callMethod<void>("clearFlags", "(I)V", FLAG_KEEP_SCREEN_ON);
+    });
+#else
+    Q_UNUSED(on)
+#endif
+}
+
+// Downloads
+
+QVariantMap Backend::downloadMap(const Download &item) const {
+    static const char *states[] = {"queued", "running", "done", "failed"};
+    const Entry &e = item.entry;
+    QVariantMap map = EntryModel::toMap(e);
+    const QString seriesName = lookup(e.seriesKey).name;
+    map.insert("seriesName", seriesName.isEmpty() ? item.seriesName : seriesName);
+    map.insert("state", QString::fromLatin1(states[item.state]));
+    map.insert("received", double(item.received));
+    map.insert("total", double(item.total));
+    map.insert("progress", item.total > 0 ? double(item.received) / double(item.total) : -1.0);
+    map.insert("size", QLocale().formattedDataSize(item.state == Download::Done ? item.total : item.received, 1, QLocale::DataSizeTraditionalFormat));
+    map.insert("totalSize", item.total > 0 ? QLocale().formattedDataSize(item.total, 1, QLocale::DataSizeTraditionalFormat) : QString());
+    map.insert("error", item.error);
+    map.insert("watched", progress(e.key));
+    return map;
+}
+
+QVariantList Backend::downloads() const {
+    QVariantList list;
+    for (const auto &item : m_offline->list())
+        list.append(downloadMap(item));
+    return list;
+}
+
+QString Backend::freeSpace() const {
+    return QLocale().formattedDataSize(QStorageInfo(m_offline->directory()).bytesAvailable(), 1, QLocale::DataSizeTraditionalFormat);
+}
+
+QVariantMap Backend::download(const QString &key) const {
+    const Download *item = m_offline->find(key);
+    return item ? downloadMap(*item) : QVariantMap{{"state", QString()}};
+}
+
+bool Backend::canDownload(const QString &key) const { return Offline::canDownload(lookup(key)); }
+
+void Backend::startDownload(const QString &key) {
+    const Entry e = lookup(key);
+    m_offline->add(e, e.kind == Entry::Episode ? lookup(e.seriesKey).name : QString());
+}
+
+void Backend::retryDownload(const QString &key) { m_offline->retry(key); }
+
+void Backend::removeDownload(const QString &key) { m_offline->remove(key); }
+
+void Backend::keepAwake(bool on) {
+#ifdef Q_OS_ANDROID
+    QNativeInterface::QAndroidApplication::runOnAndroidMainThread([on] {
+        static QJniObject lock;
+        if (!lock.isValid()) {
+            const QJniObject context = QNativeInterface::QAndroidApplication::context();
+            const QJniObject power = context.callObjectMethod(
+                "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+                QJniObject::fromString("power").object<jstring>());
+            constexpr jint PARTIAL_WAKE_LOCK = 1;
+            lock = power.callObjectMethod("newWakeLock",
+                                          "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+                                          PARTIAL_WAKE_LOCK, QJniObject::fromString("zap:download").object<jstring>());
+            if (!lock.isValid())
+                return;
+            lock.callMethod<void>("setReferenceCounted", "(Z)V", jboolean(false));
+        }
+        if (on)
+            lock.callMethod<void>("acquire", "()V");
+        else if (lock.callMethod<jboolean>("isHeld", "()Z"))
+            lock.callMethod<void>("release", "()V");
+        QJniEnvironment env;
+        env.checkAndClearExceptions();
+    });
+#else
+    Q_UNUSED(on)
+#endif
 }
 
 // Series
@@ -937,4 +1095,189 @@ QVariantList Backend::seasons() const {
     for (auto it = counts.cbegin(); it != counts.cend(); ++it)
         list.append(QVariantMap{{"season", it.key()}, {"count", it.value()}});
     return list;
+}
+
+// Browse rows: the home page, and movies and series before a category is picked.
+
+void Backend::touchLibrary() {
+    ++m_library;
+    emit libraryChanged();
+}
+
+QVariantList Backend::shelves(const QString &page) const {
+    QVariantList list;
+    auto add = [&](const QString &id, const QString &title, bool wide = false) {
+        const qsizetype count = shelfEntries(id).size();
+        if (count > 0)
+            list.append(QVariantMap{{"id", id}, {"title", title}, {"count", int(count)}, {"wide", wide}});
+    };
+    auto categoriesOf = [&](Entry::Kind kind) {
+        QStringList ids;
+        for (const auto &category : std::as_const(m_categories))
+            if (category.kind == kind && m_categoryCounts.value(category.id) > 0)
+                ids << category.id;
+        return ids;
+    };
+
+    if (page == "home") {
+        add("continue", tr("Continue watching"));
+        add("favorites", tr("My list"));
+        add("live", tr("On TV now"), true);
+        add("downloads", tr("Downloaded"));
+        // A taste of each: the provider's first sections, movies and series in turn.
+        const QStringList movies = categoriesOf(Entry::Movie), shows = categoriesOf(Entry::Series);
+        for (int i = 0; i < 6; ++i) {
+            if (i < movies.size())
+                add("cat:" + movies[i], tr("Movies · %1").arg(categoryName(movies[i])));
+            if (i < shows.size())
+                add("cat:" + shows[i], tr("Series · %1").arg(categoryName(shows[i])));
+        }
+    } else if (page == "movies" || page == "series") {
+        const bool movies = page == "movies";
+        add(movies ? "continue|movie" : "continue|episode", tr("Continue watching"));
+        add(movies ? "favorites|movie" : "favorites|series", tr("My list"));
+        for (const auto &id : categoriesOf(movies ? Entry::Movie : Entry::Series))
+            add("cat:" + id, categoryName(id));
+    }
+    return list;
+}
+
+QVector<Entry> Backend::shelfEntries(const QString &id) const {
+    QVector<Entry> list;
+    // "continue|movie" keeps one kind; a category id has bars of its own.
+    const bool category = id.startsWith("cat:");
+    const QString what = category ? id : id.section('|', 0, 0);
+    const QString kind = category ? QString() : id.section('|', 1);
+    auto wanted = [&](const Entry &e) { return kind.isEmpty() || Entry::kindName(e.kind) == kind; };
+
+    if (what == "continue") {
+        QList<Resume> resumes = m_resume.values();
+        std::sort(resumes.begin(), resumes.end(), [](const Resume &a, const Resume &b) { return a.updated > b.updated; });
+        for (const auto &r : std::as_const(resumes)) {
+            const Entry e = m_index.value(r.entry.key, r.entry);
+            if (wanted(e))
+                list.append(e);
+        }
+    } else if (what == "favorites") {
+        // Newest first, like a list one keeps adding to.
+        for (auto it = m_favorites.crbegin(); it != m_favorites.crend(); ++it) {
+            const auto found = m_index.constFind(*it);
+            if (found != m_index.cend() && wanted(*found))
+                list.append(*found);
+        }
+    } else if (what == "live") {
+        // Favourite channels first, then the provider's own order.
+        QSet<QString> seen;
+        for (const auto &key : std::as_const(m_favorites)) {
+            const auto found = m_index.constFind(key);
+            if (found != m_index.cend() && found->kind == Entry::Live) {
+                list.append(*found);
+                seen.insert(key);
+            }
+        }
+        for (const auto &e : std::as_const(m_live)) {
+            if (list.size() >= 60)
+                break;
+            if (!seen.contains(e.key))
+                list.append(e);
+        }
+    } else if (what == "downloads") {
+        for (const auto &item : m_offline->list())
+            if (item.state == Download::Done)
+                list.append(item.entry);
+    } else if (what.startsWith("cat:")) {
+        const QString group = what.mid(4);
+        for (const auto *source : {&m_movies, &m_shows, &m_live})
+            for (const auto &e : *source)
+                if (e.group == group)
+                    list.append(e);
+    }
+    return list;
+}
+
+QVariantList Backend::shelf(const QString &id, int limit) const {
+    QVariantList list;
+    const QVector<Entry> entries = shelfEntries(id);
+    for (const auto &e : entries) {
+        if (limit > 0 && list.size() >= limit)
+            break;
+        list.append(entry(e.key));
+    }
+    return list;
+}
+
+void Backend::feature(const QString &page) {
+    QString key = m_featuredBy.value(page);
+    if (key.isEmpty() || lookup(key).key.isEmpty()) {
+        // Something with a poster from near the top of the provider's lists,
+        // a different one each day.
+        // The provider's first section is usually what's new.
+        QVector<Entry> candidates;
+        auto take = [&](const QVector<Entry> &source, Entry::Kind kind) {
+            QString first;
+            for (const auto &category : std::as_const(m_categories))
+                if (category.kind == kind && m_categoryCounts.value(category.id) > 0) {
+                    first = category.id;
+                    break;
+                }
+            int taken = 0;
+            for (const auto &e : source) {
+                if (taken >= 24)
+                    break;
+                if (!e.logo.isEmpty() && (first.isEmpty() || e.group == first)) {
+                    candidates.append(e);
+                    ++taken;
+                }
+            }
+        };
+        if (page != "series")
+            take(m_movies, Entry::Movie);
+        if (page != "movies")
+            take(m_shows, Entry::Series);
+        if (candidates.isEmpty())
+            return;
+        const int day = int(QDate::currentDate().toJulianDay() % 1000);
+        const int salt = page == "home" ? 0 : page == "movies" ? 7 : 13;
+        key = candidates.at((day * 5 + salt) % candidates.size()).key;
+        m_featuredBy.insert(page, key);
+    }
+    if (key == m_featured.key)
+        return;
+    m_featured = lookup(key);
+    m_featuredDetails = Details();
+    emit featuredChanged();
+
+    const Source source = sourceById(m_featured.sourceId);
+    if (!source.isXtream() || m_featured.id.isEmpty())
+        return;
+    const bool movie = m_featured.kind == Entry::Movie;
+    const QString path = sourceDirectory(source.id) + (movie ? "/movies/" : "/series/") + m_featured.id + ".json";
+    const QString url = movie ? source.xtreamApi("get_vod_info", "&vod_id=" + m_featured.id)
+                              : source.xtreamApi("get_series_info", "&series_id=" + m_featured.id);
+    const Entry featured = m_featured;
+    fetchAll({{url, path}}, CatalogAge, [this, source, featured, movie, path](const QStringList &) {
+        if (m_featured.key != featured.key)
+            return;
+        QFile file(path);
+        const QByteArray data = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        if (movie)
+            m_featuredDetails = CatalogParser::parseXtreamVodInfo(data);
+        else
+            CatalogParser::parseXtreamSeriesInfo(source, featured, data, &m_featuredDetails);
+        emit featuredChanged();
+    });
+}
+
+QVariantMap Backend::featured() const {
+    if (m_featured.key.isEmpty())
+        return {};
+    QVariantMap map = m_featuredDetails.toMap();
+    map.insert(entry(m_featured.key));
+    if (!m_featuredDetails.plot.isEmpty())
+        map.insert("plot", m_featuredDetails.plot);
+    if (m_featured.year.isEmpty() && !m_featuredDetails.released.isEmpty())
+        map.insert("year", m_featuredDetails.released.left(4));
+    if (m_featured.rating.isEmpty())
+        map.insert("rating", m_featuredDetails.rating);
+    return map;
 }

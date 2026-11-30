@@ -78,5 +78,6 @@ QVariantMap EntryModel::toMap(const Entry &e) {
             {"logo", e.logo},     {"url", e.url},                    {"number", e.number},
             {"plot", e.plot},     {"year", e.year},                  {"rating", e.rating},
             {"season", e.season}, {"episode", e.episode},            {"seriesKey", e.seriesKey},
-            {"duration", double(e.duration)}, {"source", e.sourceId}};
+            {"duration", double(e.duration)}, {"source", e.sourceId},
+            {"group", e.group}};
 }

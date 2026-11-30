@@ -12,6 +12,7 @@
 #include "downloader.h"
 #include "entrymodel.h"
 #include "guide.h"
+#include "offline.h"
 
 struct Resume {
     qint64 position = 0; // milliseconds
@@ -48,6 +49,12 @@ class Backend : public QObject, public EntryContext {
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
+    Q_PROPERTY(QVariantList downloads READ downloads NOTIFY downloadsChanged)
+    Q_PROPERTY(QString freeSpace READ freeSpace NOTIFY downloadsChanged)
+    // Bumped when what the browse rows show changes: the lists, favourites,
+    // what's being watched or downloaded. Not by the clock, so rows keep their place.
+    Q_PROPERTY(int library READ library NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantMap featured READ featured NOTIFY featuredChanged)
 
 public:
     explicit Backend(const QString &configDir = {}, const QString &dataDir = {}, const QString &cacheDir = {},
@@ -89,6 +96,12 @@ public:
     // Zap's own language; empty follows Omarchy. Omarchy's setting is never touched.
     QString language() const { return m_language; }
     void setLanguage(const QString &language);
+    // Movies and episodes kept for watching offline, newest first.
+    QVariantList downloads() const;
+    QString freeSpace() const;
+    int library() const { return m_library; }
+    // The title the banner on top of a browse page shows, with its backdrop.
+    QVariantMap featured() const;
 
     Q_INVOKABLE QVariantMap entry(const QString &key) const;
     Q_INVOKABLE QVariantList programmes(const QString &key, double from, double to) const;
@@ -107,7 +120,24 @@ public:
     Q_INVOKABLE QString neighbor(const QString &key, int delta) const;
     Q_INVOKABLE QString nextEpisode(const QString &key) const;
     Q_INVOKABLE bool openExternally(const QString &key, double position = 0);
+    // Android only: stops the screen going to sleep while a video plays.
+    Q_INVOKABLE void keepScreenOn(bool on);
     Q_INVOKABLE void refresh();
+    // The rows a browse page ("home", "movies" or "series") shows, as
+    // {id, title, count, wide}; shelf() gives a row's first entries.
+    Q_INVOKABLE QVariantList shelves(const QString &page) const;
+    Q_INVOKABLE QVariantList shelf(const QString &id, int limit) const;
+    // Picks the banner's title for a page and loads its backdrop.
+    Q_INVOKABLE void feature(const QString &page);
+    // Tells the rows to re-read progress, after something stops playing.
+    Q_INVOKABLE void touchLibrary();
+    // Its download's state ("" when there's none, or "queued", "running",
+    // "done", "failed"), progress and size.
+    Q_INVOKABLE QVariantMap download(const QString &key) const;
+    Q_INVOKABLE bool canDownload(const QString &key) const;
+    Q_INVOKABLE void startDownload(const QString &key);
+    Q_INVOKABLE void retryDownload(const QString &key);
+    Q_INVOKABLE void removeDownload(const QString &key);
     Q_INVOKABLE QString saveSource(const QVariantMap &values);
     Q_INVOKABLE void removeSource(const QString &id);
     Q_INVOKABLE void dismissProblems();
@@ -135,6 +165,9 @@ signals:
     void revisionChanged();
     void volumeChanged();
     void languageChanged();
+    void downloadsChanged();
+    void libraryChanged();
+    void featuredChanged();
 
 private:
     void loadSources();
@@ -150,6 +183,7 @@ private:
     void rebuild();
     void setEpisodes(const QVector<Entry> &episodes);
     void bump();
+    QVector<Entry> shelfEntries(const QString &id) const;
     void begin(const QString &status);
     void end();
     void addProblem(const Source &source, const QString &problem);
@@ -161,6 +195,9 @@ private:
     void fetchAll(const QList<QPair<QString, QString>> &files, qint64 maxAge,
                   std::function<void(const QStringList &)> done);
     template <typename T, typename F> void watch(QFuture<T> future, F then);
+    QVariantMap downloadMap(const Download &item) const;
+    // Android only: keeps the processor awake while a download runs, screen off.
+    void keepAwake(bool on);
 
     QString m_configDir, m_dataDir, m_cacheDir;
     QList<Source> m_sources;
@@ -173,8 +210,9 @@ private:
     QVector<Category> m_categories;
     Guide m_guide;
     Downloader m_downloader;
+    Offline *m_offline;
 
-    QString m_section = "live";
+    QString m_section = "home";
     QString m_category;
     QHash<QString, QString> m_categoryBySection;
     QString m_query;
@@ -205,6 +243,10 @@ private:
     QStringList m_problems;
     qint64 m_now = 0;
     int m_revision = 0;
+    int m_library = 0;
+    Entry m_featured;
+    Details m_featuredDetails;
+    QHash<QString, QString> m_featuredBy; // page → key, so the banner stays put
     QTimer m_tick;
     QTimer m_saveTimer;
 };

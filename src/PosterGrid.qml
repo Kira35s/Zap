@@ -19,16 +19,27 @@ FocusScope {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 16
+        anchors.margins: win.compact ? 8 : 16
+        anchors.leftMargin: win.compact ? 8 : win.pageMargin - 8
+        anchors.rightMargin: win.compact ? 8 : win.pageMargin - 8
         spacing: 10
 
         RowLayout {
+            visible: !win.compact
             Layout.fillWidth: true
+            spacing: 4
+            ToolButton {
+                icon.source: "qrc:/icons/back.svg"
+                icon.color: win.ink
+                focusPolicy: Qt.NoFocus
+                onClicked: win.back()
+            }
             Label {
-                text: win.sectionTitle(backend.section)
-                font.pixelSize: 22
+                text: win.sectionTitle(backend.section) + "  ›  " + win.categoryTitle()
+                font.pixelSize: 24
                 font.bold: true
                 color: win.ink
+                elide: Text.ElideRight
                 Layout.fillWidth: true
             }
             Label {
@@ -105,7 +116,7 @@ FocusScope {
             keyNavigationEnabled: true
             ScrollBar.vertical: ScrollBar {}
 
-            readonly property int columns: Math.max(1, Math.floor(width / 168))
+            readonly property int columns: Math.max(1, Math.floor(width / (win.compact ? 120 : 168)))
             cellWidth: Math.floor(width / columns)
             cellHeight: Math.round((cellWidth - 16) * 1.5) + 52
 
@@ -199,7 +210,7 @@ FocusScope {
                     anchors.topMargin: 6
                     x: 8
                     width: parent.width - 16
-                    text: cell.name
+                    text: win.cleanName(cell.name, cell.year)
                     color: cell.current ? win.ink : "#b9b9c2"
                     font.bold: cell.current
                     elide: Text.ElideRight
@@ -220,8 +231,11 @@ FocusScope {
                     onClicked: {
                         grid.currentIndex = cell.index
                         grid.forceActiveFocus()
+                        if (win.touch)
+                            win.activate(cell.key)
                     }
-                    onDoubleClicked: win.activate(cell.key)
+                    onDoubleClicked: if (!win.touch) win.activate(cell.key)
+                    onPressAndHold: if (win.touch) win.toggleFavorite(cell.key)
                 }
             }
 
@@ -230,7 +244,8 @@ FocusScope {
                 width: Math.min(parent.width - 48, 420)
                 visible: grid.count === 0
                 text: backend.sources.length === 0
-                      ? qsTr("No sources yet. Press 7 to add an Xtream Codes account or an M3U playlist.")
+                      ? (win.touch ? qsTr("No sources yet. Open Sources from the menu to add an Xtream Codes account or an M3U playlist.")
+                                 : qsTr("No sources yet. Press 7 to add an Xtream Codes account or an M3U playlist."))
                       : backend.busy ? qsTr("Loading…") : qsTr("Nothing in this category.")
                 color: win.muted
                 wrapMode: Text.Wrap
